@@ -246,3 +246,9 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.gitignore.io/api/linux,python,windows,pycharm+all,visualstudiocode
+# Experiment outputs. These are archived under
+# ~/Master_Thesis_John/experiments/ and must not enter the source history.
+results/
+train_logs/
+*.SC2Replay
+*.mp4

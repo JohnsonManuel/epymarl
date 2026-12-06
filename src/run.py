@@ -11,6 +11,7 @@ import torch as th
 
 from controllers import REGISTRY as mac_REGISTRY
 from components.episode_buffer import ReplayBuffer
+from components.shared_memory import SharedExplorationMemory
 from components.transforms import OneHot
 from learners import REGISTRY as le_REGISTRY
 from runners import REGISTRY as r_REGISTRY
@@ -58,6 +59,16 @@ def run(_run, _config, _log):
     if args.use_wandb:
         logger.setup_wandb(
             _config, args.wandb_team, args.wandb_project, args.wandb_mode
+        )
+
+    if getattr(args, "use_trackio", False):
+        assert not args.use_wandb, (
+            "use_trackio and use_wandb both set; pick one tracker."
+        )
+        logger.setup_trackio(
+            _config,
+            getattr(args, "trackio_project", None),
+            getattr(args, "trackio_space_id", None),
         )
 
     # sacred is on by default
@@ -139,6 +150,44 @@ def run_sequential(args, logger):
 
     # Give runner the scheme
     runner.setup(scheme=scheme, groups=groups, preprocess=preprocess, mac=mac)
+
+    # Centralized shared exploration memory (thesis mechanism). Created ONCE here and
+    # injected into BOTH the runner (passive reward-bonus + diagnostics) and the mac
+    # (active directed action selection), so a single shared table backs whichever
+    # mode(s) are enabled -- this is what makes the exploration collaborative.
+    passive = getattr(args, "use_shared_memory", False)
+    active = getattr(args, "sm_active_selection", False)
+    if passive or active:
+        shared_memory = SharedExplorationMemory(
+            bonus_coef=getattr(args, "sm_bonus_coef", 0.05),
+            discretization=getattr(args, "sm_discretization", 0.25),
+            hash_dim=getattr(args, "sm_hash_dim", 16),
+            hash_seed=getattr(args, "sm_hash_seed", 0),
+            select_beta=getattr(args, "sm_select_beta", 0.5),
+            n_agents=args.n_agents,
+            count_mode=getattr(args, "sm_count_mode", "team"),
+            combine=getattr(args, "sm_combine", "minimum"),
+            obs_slice=getattr(args, "sm_obs_slice", "all"),
+        )
+        runner.shared_memory = shared_memory
+        mac.shared_memory = shared_memory
+        modes = []
+        if passive:
+            modes.append(f"PASSIVE reward-bonus (coef={shared_memory.bonus_coef})")
+        if active:
+            desc = f"ACTIVE directed-selection (beta={shared_memory.select_beta}"
+            if shared_memory.per_agent:
+                desc += f", per-agent counts combined by '{shared_memory.combine}'"
+            else:
+                desc += ", single team-wide count table"
+            if shared_memory._slice_idx is not None:
+                desc += (f", counting {shared_memory._slice_idx.size} of the obs "
+                         f"features [{shared_memory.obs_slice}]")
+            modes.append(desc + ")")
+        logger.console_logger.info(
+            "Shared exploration memory ENABLED [" + " + ".join(modes) + "] "
+            f"(SimHash hash_dim={shared_memory.hash_dim})."
+        )
 
     # Learner
     learner = le_REGISTRY[args.learner](mac, buffer.scheme, logger, args)

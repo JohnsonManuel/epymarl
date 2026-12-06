@@ -31,6 +31,10 @@ class EpisodeRunner:
 
         self.t_env = 0
 
+        # Centralized shared exploration memory (thesis mechanism). Injected by
+        # run.py when enabled (shared with the mac), None otherwise.
+        self.shared_memory = None
+
         self.train_returns = []
         self.test_returns = []
         self.train_stats = {}
@@ -94,16 +98,32 @@ class EpisodeRunner:
             terminated = terminated or truncated
             if test_mode and self.args.render:
                 self.env.render()
+            # episode_return tracks the EXTRINSIC reward only, so reported returns
+            # and win-rate stay directly comparable to the baseline runs.
             episode_return += reward
+
+            # Shared exploration memory: add a count-based novelty bonus for the
+            # state just entered, during training only. This intrinsic bonus is
+            # added to the reward the learner sees (train_reward), NOT to
+            # episode_return, keeping the A/B comparison clean.
+            train_reward = reward
+            if (
+                self.shared_memory is not None
+                and self.args.use_shared_memory
+                and not test_mode
+                and not terminated
+            ):
+                bonus = self.shared_memory.visit(self.env.get_state())
+                train_reward = reward + bonus
 
             post_transition_data = {
                 "actions": actions,
                 "terminated": [(terminated != env_info.get("episode_limit", False),)],
             }
             if self.args.common_reward:
-                post_transition_data["reward"] = [(reward,)]
+                post_transition_data["reward"] = [(train_reward,)]
             else:
-                post_transition_data["reward"] = [tuple(reward)]
+                post_transition_data["reward"] = [tuple(train_reward)]
 
             self.batch.update(post_transition_data, ts=self.t)
 
@@ -148,6 +168,25 @@ class EpisodeRunner:
             if hasattr(self.mac.action_selector, "epsilon"):
                 self.logger.log_stat(
                     "epsilon", self.mac.action_selector.epsilon, self.t_env
+                )
+            if self.shared_memory is not None:
+                for _d in ("sm_last_decision_spread", "sm_last_bonus_max"):
+                    _v = getattr(self.mac, _d, None)
+                    if _v is not None:
+                        self.logger.log_stat("sm_" + _d[8:], float(_v), self.t_env)
+                sc = getattr(self.mac, "sm_last_scale", None)
+                if sc is not None:
+                    self.logger.log_stat("sm_anneal_scale", float(sc), self.t_env)
+                st = self.shared_memory.stats()
+                for k, v in st.items():
+                    self.logger.log_stat("sm_" + k, v, self.t_env)
+                self.logger.console_logger.info(
+                    f"[shared-mem] passive[buckets={st['n_buckets']} "
+                    f"visits={st['total_visits']} "
+                    f"unique_ratio={st['unique_ratio']:.3f} "
+                    f"mean_bonus={st['mean_bonus']:.4f}] "
+                    f"active[obs_buckets={st['action_buckets']} "
+                    f"records={st['action_records']}]"
                 )
             self.log_train_stats_t = self.t_env
 

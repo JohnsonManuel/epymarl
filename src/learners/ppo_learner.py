@@ -7,6 +7,7 @@ from torch.optim import Adam
 from components.episode_buffer import EpisodeBatch
 from components.standarize_stream import RunningMeanStd
 from modules.critics import REGISTRY as critic_resigtry
+from utils.rl_utils import build_td_lambda_targets
 
 
 class PPOLearner:
@@ -49,7 +50,16 @@ class PPOLearner:
         actions = actions[:, :-1]
 
         if self.args.standardise_rewards:
-            self.rew_ms.update(rewards)
+            # Update over VALID timesteps only. Episodes end at different times, so a
+            # large share of every batch is padding (batch["filled"]), and padded
+            # rewards are zeros. Including them biases the mean and distorts the
+            # variance, which rescales the whole reward signal. Every other use of the
+            # batch in this learner is masked; these statistics updates were not.
+            _valid = batch["filled"][:, :-1].float()
+            _valid[:, 1:] = _valid[:, 1:] * (1 - terminated[:, :-1])
+            _v = _valid[..., 0] > 0
+            if _v.any():
+                self.rew_ms.update(rewards[_v])
             rewards = (rewards - self.rew_ms.mean) / th.sqrt(self.rew_ms.var)
 
         if self.args.common_reward:
@@ -85,7 +95,13 @@ class PPOLearner:
 
             pi = mac_out
             advantages, critic_train_stats = self.train_critic_sequential(
-                self.critic, self.target_critic, batch, rewards, critic_mask
+                self.critic,
+                self.target_critic,
+                batch,
+                rewards,
+                critic_mask,
+                terminated,
+                update_stats=(k == 0),
             )
             advantages = advantages.detach()
             # Calculate policy grad with mask
@@ -159,7 +175,10 @@ class PPOLearner:
             )
             self.log_stats_t = t_env
 
-    def train_critic_sequential(self, critic, target_critic, batch, rewards, mask):
+    def train_critic_sequential(
+        self, critic, target_critic, batch, rewards, mask, terminated,
+        update_stats=True
+    ):
         # Optimise critic
         with th.no_grad():
             target_vals = target_critic(batch)
@@ -168,11 +187,56 @@ class PPOLearner:
         if self.args.standardise_returns:
             target_vals = target_vals * th.sqrt(self.ret_ms.var) + self.ret_ms.mean
 
-        target_returns = self.nstep_returns(
-            rewards, mask, target_vals, self.args.q_nstep
-        )
+        if getattr(self.args, "use_td_lambda", False):
+            # lambda-returns instead of fixed n-step returns.
+            #
+            # EPyMARL issue #61 reports MAPPO failing to converge on hard SMAC
+            # scenarios including 5m_vs_6m, unresolved since January 2024 and
+            # independently reproduced by three users. The root cause proposed there
+            # is the absence of generalised advantage estimation. Neither ppo_learner
+            # nor actor_critic_learner uses lambda-returns, and the framework's own
+            # build_td_lambda_targets in utils/rl_utils.py is referenced nowhere.
+            #
+            # A GAE advantage equals the lambda-return minus the value baseline, which
+            # is exactly what this learner computes below as target_returns - v, so
+            # swapping the estimator yields GAE without reimplementing anything.
+            target_returns = build_td_lambda_targets(
+                rewards,
+                terminated,
+                mask,
+                target_vals,
+                self.n_agents,
+                self.args.gamma,
+                self.args.td_lambda,
+            )
+        else:
+            target_returns = self.nstep_returns(
+                rewards, mask, target_vals, self.args.q_nstep
+            )
         if self.args.standardise_returns:
-            self.ret_ms.update(target_returns)
+            # Two corrections, both restoring behaviour the surrounding code already
+            # assumes. Without them 5 of 9 MAPPO runs died in Slurm array 337,
+            # baselines included: q_taken_mean drifted monotonically (0.18 -> -15.3 on
+            # 5m_vs_6m), critic_grad_norm reached 106, and NaN reached the policy where
+            # Categorical raises. Reproduced locally on CPU, so not a GPU artefact.
+            #
+            # 1. Update over VALID timesteps only. Padded entries of target_returns
+            #    hold zeros or stale bootstrap values -- a mass of near-identical
+            #    numbers that collapses the variance and biases the mean. At a measured
+            #    variance of 6.6e-08, an ordinary target is amplified to ~3900, which
+            #    destroys the network in a single update. The loss on the lines below
+            #    and both diagnostics are masked; only this was not.
+            #
+            # 2. Update once per batch, not once per epoch. This method is called
+            #    inside "for k in range(self.args.epochs)", so the statistics were
+            #    re-estimated every epoch and the drift compounded. Algorithm 1 of
+            #    Yu et al. (2022) computes the normalised reward-to-go once per
+            #    rollout, before the update loop. This also matters for adopting their
+            #    hyperparameters: at their recommended 10-15 epochs, per-epoch updates
+            #    would compound the drift 10-15x per batch.
+            valid = (mask[..., 0] > 0) if mask.dim() == 3 else (mask > 0)
+            if update_stats and valid.any():
+                self.ret_ms.update(target_returns[valid])
             target_returns = (target_returns - self.ret_ms.mean) / th.sqrt(
                 self.ret_ms.var
             )

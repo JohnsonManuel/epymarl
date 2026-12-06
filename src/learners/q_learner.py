@@ -58,7 +58,14 @@ class QLearner:
         avail_actions = batch["avail_actions"]
 
         if self.args.standardise_rewards:
-            self.rew_ms.update(rewards)
+            # Update over VALID timesteps only -- see the note in ppo_learner. Padded
+            # rewards are zeros and biased these statistics, rescaling the whole reward
+            # signal. standardise_rewards defaults to True for QMIX, so every QMIX run
+            # before 2026-11-26 carried this bias; it applied identically to all arms,
+            # so within-set comparisons remain valid, but absolute values shift.
+            _v = mask[..., 0] > 0 if mask.dim() == 3 else mask > 0
+            if _v.any():
+                self.rew_ms.update(rewards[_v])
             rewards = (rewards - self.rew_ms.mean) / th.sqrt(self.rew_ms.var)
 
         if self.args.common_reward:
@@ -123,7 +130,10 @@ class QLearner:
         )
 
         if self.args.standardise_returns:
-            self.ret_ms.update(targets)
+            # Update over VALID timesteps only -- see the note in ppo_learner.
+            _vt = mask[..., 0] > 0 if mask.dim() == 3 else mask > 0
+            if _vt.any():
+                self.ret_ms.update(targets[_vt])
             targets = (targets - self.ret_ms.mean) / th.sqrt(self.ret_ms.var)
 
         # Td-error
